@@ -5,7 +5,9 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    # Ubuntu 24.04 自带 clang/lld/llvm 18，满足 rtl9617c-pe-offload 的
+    # Taroko MIPS-I 裸机固件构建要求（22.04 默认的 llvm-14 会导致失败）
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
@@ -32,6 +34,11 @@ jobs:
             python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils \
             re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl \
             unzip vim wget xmlto xxd zlib1g-dev zstd
+          echo "--- LLVM toolchain versions ---"
+          clang --version | head -1
+          ld.lld --version
+          llvm-objcopy --version | head -1
+          llvm-objdump --version | head -1
 
       - name: Install Rust and musl target
         run: |
@@ -63,8 +70,6 @@ jobs:
           make defconfig
           echo "--- selected target ---"
           grep -E '^CONFIG_TARGET_(rtl9617c)|youhua_pt1570' .config | head -20
-          echo "--- available PT1570 devices ---"
-          grep -i 'pt1570' .config | head -20 || true
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -75,7 +80,12 @@ jobs:
 
       - name: Build firmware
         working-directory: source
-        run: make -j$(nproc)
+        run: |
+          if ! make -j$(nproc); then
+            echo "::error::构建失败，用 make -j1 V=s 重新运行以输出详细错误"
+            make -j1 V=s 2>&1 | tail -250
+            exit 1
+          fi
 
       - name: Verify and checksum
         working-directory: source
