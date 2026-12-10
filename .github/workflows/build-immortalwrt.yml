@@ -1,151 +1,261 @@
-name: Build ImmortalWrt for PT1570-H10 (RTL9617C)
-
 # ============================================================
-# WORKFLOW VERSION: v6-DERIVE-FROM-DEFAULT  (2026-12-10)
-# 上传后在 GitHub 文件里搜索 "v6-DERIVE"，搜得到才是最新版。
-# 本版从 defconfig 实际生成的 PT1500 符号反推 PT1570 符号，不再硬编码前缀格式。
-# 旧版会静默选中默认机型 PT1500，务必确认此标记存在！
+# WORKFLOW VERSION: v8-PON-MIN  (2026-12-10)
+# 上传后在 GitHub 文件里搜索 "v8-PON-MIN"，搜得到才是最新版。
+#
+# 源码：chkdsk228/pt1570-h10-ct（含真正的电信 CT 版
+# DTS: rtl9617c-pt1570-h10-ct-2p5g.dts）。
+#
+# v8 变更（方案 A：只保留 PON 光口 + Web 管理）：
+#   - 在 clone 后改写 CT 设备的 DEVICE_PACKAGES，去掉 QoS-v2 / PE 卸载 /
+#     WFO / WiFi 驱动 / Vantage 主题 / 各类工具，只留 PON 控制套件、
+#     PON 的 LuCI 页面与最小 Web 栈。
+#   - 删除 Vantage 主题拉取步骤（不再依赖该主题）。
+#   - .config 里去掉 luci-app-firewall（防火墙页面不属于 PON 套件）。
+#   注意：PON 内核驱动在 target 内核里，不受 DEVICE_PACKAGES 影响。
 # ============================================================
+name: Build ImmortalWrt for PT1570-H10-CT (RTL9617C)
 
 on:
   workflow_dispatch:
 
 jobs:
   build:
-    # Ubuntu 24.04 自带 clang/lld/llvm 18，满足 rtl9617c-pe-offload 的
-    # Taroko MIPS-I 裸机固件构建要求（22.04 默认的 llvm-14 会导致失败）
+    # ubuntu-24.04 自带 clang/lld/llvm 18，满足 rtl9617c-pe-offload 的
+    # Taroko MIPS-I 裸机固件构建要求（22.04 默认 llvm-14 会失败）
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+
+    env:
+      CCACHE_COMPILERCHECK: '%compiler% -dumpmachine; %compiler% -dumpversion'
+      CCACHE_MAXSIZE: 4G
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Show runner
+        run: |
+          echo "系统: $(uname -a)"
+          echo "CPU: $(nproc) 核"
+          free -h
+          df -h /
+
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-                     /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
-          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache /usr/local/.ghcup /opt/az /usr/share/swift 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
 
       - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt update -y
-          sudo apt install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
-            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
-            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
-            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
-            mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
-            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils \
-            re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl \
-            unzip vim wget xmlto xxd zlib1g-dev zstd
+          ok=0
+          for attempt in 1 2 3; do
+            if sudo apt-get update -o Acquire::Retries=5 && \
+               sudo apt-get install -y --no-install-recommends --fix-missing -o Acquire::Retries=5 \
+                 asciidoc autoconf automake autopoint binutils bison build-essential \
+                 bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk \
+                 gettext git g++-multilib gcc-multilib gperf help2man intltool \
+                 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+                 libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+                 libtool libyaml-dev lld llvm ninja-build p7zip-full pahole patch pkgconf \
+                 python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+                 qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+                 uglifyjs unzip wget xmlto xxd zlib1g-dev zstd; then
+              ok=1
+              break
+            fi
+            echo "apt-get attempt ${attempt} failed, retrying..." >&2
+            sleep 5
+          done
+          [ "$ok" = 1 ] || { echo "::error::apt 依赖安装三次均失败" >&2; exit 1; }
           echo "--- LLVM toolchain versions ---"
           clang --version | head -1
           ld.lld --version
           llvm-objcopy --version | head -1
-          llvm-objdump --version | head -1
 
       - name: Install Rust and musl target
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          . "$HOME/.cargo/env"
+          # rtl9617c-pon-control 用 host cargo 交叉编译 OMCI 静态库
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          source "$HOME/.cargo/env"
           rustup target add aarch64-unknown-linux-musl
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
 
-      - name: Clone RTL9617C source
+      - name: Clone CT source (with PT1570-H10-CT DTS)
         run: |
-          git clone -b master https://github.com/crysister/rtl9617c-immortalwrt.git source
+          # 这个仓库含真正的电信 CT 版 DTS 和已验证的 config
+          git clone --depth 1 -b main https://github.com/chkdsk228/pt1570-h10-ct.git source
+          echo "--- CT DTS present? ---"
+          ls -l source/target/linux/rtl9617c/dts/rtl9617c-pt1570-h10-ct-2p5g.dts
+          echo "--- seed config present? ---"
+          ls -l source/configs/pt1570-h10-ct.config
 
-      - name: Update feeds
+      - name: Slim DEVICE_PACKAGES to PON-only set
+        working-directory: source
+        run: |
+          # DEVICE_PACKAGES 写死在 image/Makefile 的 define Device 块里，
+          # 不能靠 .config 删包，必须在源码里改写。用 Python 精确替换
+          # youhua_pt1570_h10_ct_2p5g 那一个块的 DEVICE_PACKAGES（含续行）。
+          python3 - <<'PY'
+          import re, sys
+          path = "target/linux/rtl9617c/image/Makefile"
+          src = open(path, encoding="utf-8").read()
+
+          # 方案 A：PON 控制 + LuCI PON 页面 + 最小 Web 栈
+          slim = ("fitblk rtl9617c-pon-control luci-app-rtl9617c-pon "
+                  "luci-i18n-rtl9617c-pon-zh-cn luci uhttpd uhttpd-mod-ubus")
+
+          # 逐行处理：只在 CT 设备块内替换 DEVICE_PACKAGES 行，
+          # 并跳过其后所有以反斜杠结尾的续行 + 最后的收尾行。
+          lines = src.split("\n")
+          out, in_block, done = [], False, False
+          i = 0
+          while i < len(lines):
+              line = lines[i]
+              if line.startswith("define Device/youhua_pt1570_h10_ct_2p5g"):
+                  in_block = True
+              if in_block and not done and re.match(r"^\s*DEVICE_PACKAGES\s*:?=", line):
+                  indent = re.match(r"^(\s*)", line).group(1)
+                  out.append(indent + "DEVICE_PACKAGES := " + slim)
+                  done = True
+                  in_block = False
+                  i += 1
+                  # 跳过续行：以 \ 结尾的行，以及最后一行不以 \ 结尾的收尾行
+                  while i < len(lines):
+                      cont = lines[i].rstrip().endswith("\\")
+                      i += 1
+                      if not cont:
+                          break
+                  continue
+              out.append(line)
+              if in_block and line.strip() == "endef":
+                  in_block = False
+              i += 1
+
+          if not done:
+              sys.exit("::error::CT 设备块内未找到 DEVICE_PACKAGES，中止以免编出非精简固件")
+          open(path, "w", encoding="utf-8").write("\n".join(out))
+          print("CT DEVICE_PACKAGES slimmed to:")
+          print("  " + slim)
+          PY
+
+          echo "--- resulting CT device block ---"
+          sed -n '/define Device\/youhua_pt1570_h10_ct_2p5g/,/endef/p' \
+            target/linux/rtl9617c/image/Makefile
+          # 强校验：目标行存在，且 CT 块内不含被剔除的包
+          grep -q 'DEVICE_PACKAGES := fitblk rtl9617c-pon-control' \
+            target/linux/rtl9617c/image/Makefile || \
+            { echo "::error::DEVICE_PACKAGES 改写未生效"; exit 1; }
+          ct_block=$(sed -n '/define Device\/youhua_pt1570_h10_ct_2p5g/,/endef/p' \
+            target/linux/rtl9617c/image/Makefile)
+          echo "$ct_block" | grep -qE 'qos-v2|pe-offload|vantage|rtw89|wfo' && \
+            { echo "::error::CT 块仍有未剔除的包"; exit 1; }
+          echo "DEVICE_PACKAGES slim OK"
+
+      - name: Update and install feeds
         working-directory: source
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate config for PT1570-H10
+      # v8：Vantage 主题已从 DEVICE_PACKAGES 中移除，无需再拉取外部主题仓库。
+
+      - name: Apply feed LuCI patches (optional)
         working-directory: source
         run: |
-          # rtl9617c 是一级独立 target（不是 realtek 的子 target），subtarget 为 generic。
-          # 先 defconfig 得到完整 .config，此时默认设备 PT1500 会是 =y。
-          cat > .config << 'EOF'
-          CONFIG_TARGET_rtl9617c=y
-          CONFIG_TARGET_rtl9617c_generic=y
-          EOF
-          make defconfig
-
-          echo "--- all target/device symbols after defconfig ---"
-          grep -iE 'CONFIG_TARGET_(DEVICE_)?rtl9617c|1500|1570' .config || true
-
-          # 从 defconfig 选中的默认设备 PT1500 符号反推 PT1570 的符号，
-          # 这样前缀大小写 / DEVICE_ 段有无 / 命名规则完全跟随本仓库源码，不靠猜。
-          default_dev=$(grep -iE '^CONFIG_TARGET_.*pt1500.*h10.*2p5g=y$' .config | head -n1 | sed 's/=y$//')
-          if [ -z "$default_dev" ]; then
-            echo "::error::defconfig 后未找到默认设备 PT1500 的符号，无法反推格式。"
-            echo "请把上面 'all target/device symbols' 的完整输出贴出。"
-            exit 1
-          fi
-          echo "Default device symbol: $default_dev"
-          # 由 PT1500 符号派生 PT1570-H10-CU 符号（前缀完全继承，只换设备名部分）
-          dev=$(printf '%s' "$default_dev" | sed -E 's/youhua_pt1500_h10_2p5g/youhua_pt1570_h10_cu_2p5g/I')
-          echo "Derived PT1570 symbol: $dev"
-
-          # 若 PT1570 符号原本以注释行存在则改写为 =y，否则追加一行（oldconfig 会校验合法性）
-          if grep -qiE "^# ?${dev} is not set$" .config; then
-            sed -i -E "s/^# ?${dev} is not set$/${dev}=y/" .config
+          if [ -x ./feeds/rtl9617c/apply-luci-patches.sh ]; then
+            ./feeds/rtl9617c/apply-luci-patches.sh || echo "WARNING: apply-luci-patches.sh failed, continuing"
           else
-            echo "${dev}=y" >> .config
-          fi
-          # 关闭默认设备，避免同时选中两个
-          sed -i -E "s/^${default_dev}=y$/# ${default_dev} is not set/" .config
-          make oldconfig
-
-          echo "--- final selected device ---"
-          grep -E '^CONFIG_TARGET_rtl9617c=y|^CONFIG_TARGET_rtl9617c_generic=y' .config
-          grep -iE '^CONFIG_TARGET_.*(1500|1570).*=y$' .config || true
-          if ! grep -qiE '^CONFIG_TARGET_.*1570.*h10.*=y$' .config; then
-            echo "::error::oldconfig 后 PT1570 仍未选中，构建中止以免再次白编 PT1500。"
-            echo "请把上面所有日志贴出。"
-            exit 1
+            echo "no apply-luci-patches.sh, skipping"
           fi
 
       - name: Cache downloads
         uses: actions/cache@v4
         with:
           path: source/dl
-          key: rtl9617c-dl-${{ hashFiles('source/.config') }}
-          restore-keys: rtl9617c-dl-
+          key: pt1570-ct-dl-${{ hashFiles('source/configs/pt1570-h10-ct.config', 'source/feeds.conf.default') }}
+          restore-keys: pt1570-ct-dl-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: pt1570-ct-ccache-${{ github.run_id }}
+          restore-keys: pt1570-ct-ccache-
+
+      - name: Configure for PT1570-H10-CT
+        working-directory: source
+        run: |
+          # 直接用仓库自带的已验证配置，不再硬编码/反推设备符号
+          cp configs/pt1570-h10-ct.config .config
+          # v8 方案 A：防火墙页面不属于 PON 套件，去掉（luci 基础保留）
+          sed -i 's/^CONFIG_PACKAGE_luci-app-firewall=y$/# CONFIG_PACKAGE_luci-app-firewall is not set/' .config
+          make defconfig
+          echo "--- CT device symbol (must be =y) ---"
+          grep -E '^CONFIG_TARGET_(rtl9617c|MULTI|PER_DEVICE|DEVICE_rtl9617c)' .config | head -20
+          if ! grep -qx 'CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1570_h10_ct_2p5g=y' .config; then
+            echo "::error::CT 设备符号未选中，构建中止以免编成 CU/PT1500"
+            exit 1
+          fi
+          echo "CT device selected OK"
+
+      - name: Download package sources
+        working-directory: source
+        run: make download -j8 || make download -j1 V=s
 
       - name: Build firmware
         working-directory: source
+        shell: bash
         run: |
-          echo "--- device selected for build ---"
-          grep -E '^CONFIG_TARGET_DEVICE_rtl9617c.*=y' .config
-          if ! make -j$(nproc); then
-            echo "::error::构建失败，用 make -j1 V=s 重新运行以输出详细错误"
-            make -j1 V=s 2>&1 | tail -250
+          set -o pipefail
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -z || true
+          make -j"$(nproc)" V=s 2>&1 | tee build.log || {
+            {
+              echo "=== 提取的错误行 ==="
+              grep -nE "Error [0-9]+|error:|\*\*\*|No rule to make target|is missing|No space left|undefined reference|Cannot|failed" \
+                build.log | tail -120 || true
+              echo
+              echo "=== build.log 末尾 300 行 ==="
+              tail -300 build.log
+              echo
+              echo "=== bin 目录结构 ==="
+              find bin -maxdepth 4 2>/dev/null | head -80 || true
+            } > ci-diag.txt 2>&1
+            cat ci-diag.txt >&2
             exit 1
-          fi
+          }
 
       - name: Verify and checksum
         working-directory: source
         run: |
-          itb=$(find bin/targets/rtl9617c/generic -maxdepth 1 -iname '*pt1570*h10*.itb' 2>/dev/null | head -n1)
-          if [ -z "$itb" ]; then
-            echo "::error::未找到 PT1570-H10 固件产物，当前 bin/targets 内容："
+          shopt -s nullglob
+          itbs=(bin/targets/rtl9617c/generic/*pt1570*h10*ct*.itb)
+          if [ ${#itbs[@]} -eq 0 ]; then
+            echo "::error::未找到 PT1570-H10-CT 固件产物，当前 bin/targets 内容："
             find bin/targets -maxdepth 3 -type f 2>/dev/null | head -40 || true
             exit 1
           fi
-          ls -lh "$itb"
-          sha256sum "$itb" | tee sha256.txt
+          echo "--- firmware artifacts ---"
+          ls -lh "${itbs[@]}"
+          sha256sum "${itbs[@]}" | tee sha256.txt
+          echo "--- device check via manifest ---"
+          grep -i 'pt1570' bin/targets/rtl9617c/generic/*.manifest 2>/dev/null | head -5 || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: immortalwrt-pt1570-h10
+          name: immortalwrt-pt1570-h10-ct
           path: |
-            source/bin/targets/rtl9617c/generic/*pt1570*h10*.itb
+            source/bin/targets/rtl9617c/generic/*pt1570*h10*ct*.itb
+            source/bin/targets/rtl9617c/generic/sha256sums
             source/sha256.txt
           if-no-files-found: error
           retention-days: 30
