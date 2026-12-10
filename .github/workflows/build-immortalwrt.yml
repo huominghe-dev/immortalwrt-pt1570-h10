@@ -61,15 +61,31 @@ jobs:
         working-directory: source
         run: |
           # rtl9617c 是一级独立 target（不是 realtek 的子 target），subtarget 为 generic。
-          # 当前 master 分支仅有 PT1570-H10-CU 2.5G 机型（youhua_pt1570_h10_cu_2p5g）。
+          # 注意：OpenWrt 会把设备名转成大写生成 Kconfig 符号，不能硬编码小写 profile 名，
+          # 否则符号不存在被 defconfig 静默忽略，结果选中默认设备 PT1500。
           cat > .config << 'EOF'
           CONFIG_TARGET_rtl9617c=y
           CONFIG_TARGET_rtl9617c_generic=y
-          CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1570_h10_cu_2p5g=y
           EOF
           make defconfig
-          echo "--- selected target ---"
-          grep -E '^CONFIG_TARGET_(rtl9617c)|youhua_pt1570' .config | head -20
+
+          echo "--- available rtl9617c device symbols ---"
+          grep 'CONFIG_TARGET_DEVICE_rtl9617c' .config || true
+
+          # 关闭所有设备，再按 1570 关键字（不区分大小写）找出真实符号并启用
+          sed -i -E 's/^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_([^=]+)=y$/# CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_\1 is not set/' .config
+          dev=$(grep -iE '^# CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_[^[:space:]]*1570[^[:space:]]*h10[^[:space:]]* is not set$' .config \
+                | head -n1 | sed -E 's/^# (CONFIG_[^ ]+) is not set$/\1/')
+          if [ -z "$dev" ]; then
+            echo "::error::未在 .config 中找到 PT1570 设备符号，请检查 target/linux/rtl9617c/image/Makefile"
+            exit 1
+          fi
+          echo "Selected device symbol: $dev"
+          sed -i -E "s/^# ${dev} is not set$/${dev}=y/" .config
+          make oldconfig
+
+          echo "--- final selected device ---"
+          grep -E '^CONFIG_TARGET_rtl9617c=y|^CONFIG_TARGET_rtl9617c_generic=y|^CONFIG_TARGET_DEVICE_rtl9617c.*=y' .config
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -81,6 +97,8 @@ jobs:
       - name: Build firmware
         working-directory: source
         run: |
+          echo "--- device selected for build ---"
+          grep -E '^CONFIG_TARGET_DEVICE_rtl9617c.*=y' .config
           if ! make -j$(nproc); then
             echo "::error::构建失败，用 make -j1 V=s 重新运行以输出详细错误"
             make -j1 V=s 2>&1 | tail -250
@@ -90,7 +108,7 @@ jobs:
       - name: Verify and checksum
         working-directory: source
         run: |
-          itb=$(find bin/targets/rtl9617c/generic -maxdepth 1 -name '*youhua_pt1570_h10_cu_2p5g*.itb' 2>/dev/null | head -n1)
+          itb=$(find bin/targets/rtl9617c/generic -maxdepth 1 -iname '*pt1570*h10*.itb' 2>/dev/null | head -n1)
           if [ -z "$itb" ]; then
             echo "::error::未找到 PT1570-H10 固件产物，当前 bin/targets 内容："
             find bin/targets -maxdepth 3 -type f 2>/dev/null | head -40 || true
@@ -104,7 +122,7 @@ jobs:
         with:
           name: immortalwrt-pt1570-h10
           path: |
-            source/bin/targets/rtl9617c/generic/*youhua_pt1570_h10_cu_2p5g*.itb
+            source/bin/targets/rtl9617c/generic/*pt1570*h10*.itb
             source/sha256.txt
           if-no-files-found: error
           retention-days: 30
