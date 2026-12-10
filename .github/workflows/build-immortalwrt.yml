@@ -1,8 +1,9 @@
 name: Build ImmortalWrt for PT1570-H10 (RTL9617C)
 
 # ============================================================
-# WORKFLOW VERSION: v4-AUTODETECT-PT1570  (2026-12-10)
-# 上传后在 GitHub 文件里搜索 "v4-AUTODETECT"，搜得到才是最新版。
+# WORKFLOW VERSION: v6-DERIVE-FROM-DEFAULT  (2026-12-10)
+# 上传后在 GitHub 文件里搜索 "v6-DERIVE"，搜得到才是最新版。
+# 本版从 defconfig 实际生成的 PT1500 符号反推 PT1570 符号，不再硬编码前缀格式。
 # 旧版会静默选中默认机型 PT1500，务必确认此标记存在！
 # ============================================================
 
@@ -67,31 +68,47 @@ jobs:
         working-directory: source
         run: |
           # rtl9617c 是一级独立 target（不是 realtek 的子 target），subtarget 为 generic。
-          # 注意：OpenWrt 会把设备名转成大写生成 Kconfig 符号，不能硬编码小写 profile 名，
-          # 否则符号不存在被 defconfig 静默忽略，结果选中默认设备 PT1500。
+          # 先 defconfig 得到完整 .config，此时默认设备 PT1500 会是 =y。
           cat > .config << 'EOF'
           CONFIG_TARGET_rtl9617c=y
           CONFIG_TARGET_rtl9617c_generic=y
           EOF
           make defconfig
 
-          echo "--- available rtl9617c device symbols ---"
-          grep 'CONFIG_TARGET_DEVICE_rtl9617c' .config || true
+          echo "--- all target/device symbols after defconfig ---"
+          grep -iE 'CONFIG_TARGET_(DEVICE_)?rtl9617c|1500|1570' .config || true
 
-          # 关闭所有设备，再按 1570 关键字（不区分大小写）找出真实符号并启用
-          sed -i -E 's/^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_([^=]+)=y$/# CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_\1 is not set/' .config
-          dev=$(grep -iE '^# CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_[^[:space:]]*1570[^[:space:]]*h10[^[:space:]]* is not set$' .config \
-                | head -n1 | sed -E 's/^# (CONFIG_[^ ]+) is not set$/\1/')
-          if [ -z "$dev" ]; then
-            echo "::error::未在 .config 中找到 PT1570 设备符号，请检查 target/linux/rtl9617c/image/Makefile"
+          # 从 defconfig 选中的默认设备 PT1500 符号反推 PT1570 的符号，
+          # 这样前缀大小写 / DEVICE_ 段有无 / 命名规则完全跟随本仓库源码，不靠猜。
+          default_dev=$(grep -iE '^CONFIG_TARGET_.*pt1500.*h10.*2p5g=y$' .config | head -n1 | sed 's/=y$//')
+          if [ -z "$default_dev" ]; then
+            echo "::error::defconfig 后未找到默认设备 PT1500 的符号，无法反推格式。"
+            echo "请把上面 'all target/device symbols' 的完整输出贴出。"
             exit 1
           fi
-          echo "Selected device symbol: $dev"
-          sed -i -E "s/^# ${dev} is not set$/${dev}=y/" .config
+          echo "Default device symbol: $default_dev"
+          # 由 PT1500 符号派生 PT1570-H10-CU 符号（前缀完全继承，只换设备名部分）
+          dev=$(printf '%s' "$default_dev" | sed -E 's/youhua_pt1500_h10_2p5g/youhua_pt1570_h10_cu_2p5g/I')
+          echo "Derived PT1570 symbol: $dev"
+
+          # 若 PT1570 符号原本以注释行存在则改写为 =y，否则追加一行（oldconfig 会校验合法性）
+          if grep -qiE "^# ?${dev} is not set$" .config; then
+            sed -i -E "s/^# ?${dev} is not set$/${dev}=y/" .config
+          else
+            echo "${dev}=y" >> .config
+          fi
+          # 关闭默认设备，避免同时选中两个
+          sed -i -E "s/^${default_dev}=y$/# ${default_dev} is not set/" .config
           make oldconfig
 
           echo "--- final selected device ---"
-          grep -E '^CONFIG_TARGET_rtl9617c=y|^CONFIG_TARGET_rtl9617c_generic=y|^CONFIG_TARGET_DEVICE_rtl9617c.*=y' .config
+          grep -E '^CONFIG_TARGET_rtl9617c=y|^CONFIG_TARGET_rtl9617c_generic=y' .config
+          grep -iE '^CONFIG_TARGET_.*(1500|1570).*=y$' .config || true
+          if ! grep -qiE '^CONFIG_TARGET_.*1570.*h10.*=y$' .config; then
+            echo "::error::oldconfig 后 PT1570 仍未选中，构建中止以免再次白编 PT1500。"
+            echo "请把上面所有日志贴出。"
+            exit 1
+          fi
 
       - name: Cache downloads
         uses: actions/cache@v4
